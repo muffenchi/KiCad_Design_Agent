@@ -1,0 +1,42 @@
+npx -y copper-kicad setup
+opencode mcp add copper -- npx -y copper-kicad
+opencode mcp list
+
+opencode.json
+
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "copper": {
+        "type": "local",
+        "command": ["npx", "-y", "copper-kicad"]
+      }
+    }
+  }
+}
+
+ common Windows issue with the OpenCode npm install
+# Go to the package folder
+cd "$env:APPDATA\npm\node_modules\opencode-ai"
+
+# Run the postinstall script manually
+node postinstall.mjs
+
+
+opencode --version
+
+
+Fix (recommended): upgrade OpenCode to v2
+In PowerShell:
+
+powershell
+# remove old v1 package
+npm uninstall -g opencode-ai
+
+# install OpenCode 2
+npm install -g --allow-scripts=@opencode/cli @opencode/cli
+
+# verify
+opencode --version
+
