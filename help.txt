@@ -1,3 +1,10 @@
+KiCad Design Agent web app
+
+Install dependencies: python -m pip install -r requirements.txt
+Start OpenCode from the KiCad project folder: opencode serve --port 4096
+In another PowerShell window, run python app.py from this repository.
+Open http://127.0.0.1:8000, then enter the project folder and OpenCode password.
+
 npx -y copper-kicad setup
 opencode mcp add copper -- npx -y copper-kicad
 opencode mcp list

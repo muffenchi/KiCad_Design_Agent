@@ -144,6 +144,84 @@ def execute(root, action, mode, spec, bom):
                             "status": report.get("status"), "changed": changed}) + "\n")
     return report
 
+def chat(root, prompt, session_id=None):
+    """Run a chat turn and restore any KiCad design files changed by the agent."""
+    return _read_only(root, lambda: ai.chat(root, prompt, session_id))
+
+def classify_message(root, prompt, session_id=None):
+    """Classify a user request without allowing the AI to change project files."""
+    return _read_only(root, lambda: ai.classify_message(root, prompt, session_id))
+
+def review_parts(root, request, parts, session_id=None):
+    """Review supplier candidates in a read-only AI session."""
+    return _read_only(root, lambda: ai.review_parts(root, request, parts, session_id))
+
+def suggest_alternatives(root, identifier, session_id=None):
+    """Request alternative part identifiers without allowing design-file changes."""
+    return _read_only(root, lambda: ai.suggest_alternatives(root, identifier, session_id))
+
+def _read_only(root, operation):
+    snap, before = snapshot(root), hashes(root)
+    try:
+        result = operation()
+    finally:
+        after = hashes(root)
+        changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+        if changed:
+            restore(root, snap)
+            raise RuntimeError("Read-only chat changed KiCad files; changes were restored from a snapshot.")
+    return result
+
+def create_project(root, name):
+    """Ask Copper to initialize a new project in an empty, user-selected directory."""
+    root = Path(root).expanduser().resolve()
+    if not name or not name.strip():
+        raise ValueError("Enter a project name.")
+    if any(char in name for char in '<>:"/\\|?*') or name.strip() in {"", ".", ".."}:
+        raise ValueError("Project name contains a character that is invalid in a KiCad project filename.")
+    if root.exists():
+        if not root.is_dir() or any(root.iterdir()):
+            raise ValueError("Choose a new or empty project folder.")
+    else:
+        if not root.parent.is_dir():
+            raise ValueError("The parent folder must already exist.")
+        root.mkdir()
+    state(root)
+    snap = snapshot(root)
+    task = {
+        "mode": "design",
+        "action": "create_project",
+        "project": str(root),
+        "project_name": name.strip(),
+        "spec": {},
+        "bom": [],
+        "rules": [
+            "Create a new KiCad project only inside the selected project directory.",
+            "Use Copper KiCad tools, including project_create when available.",
+            "Do not modify files outside the selected project directory.",
+            "Do not place components or invent requirements; initialize an empty project.",
+            "Return status: ok only after the project files have been created.",
+        ],
+    }
+    try:
+        report = ai.ask(root, task, "build")
+        if report.get("status") != "ok" or not list(root.glob("*.kicad_pro")):
+            summary = str(report.get("summary", "")).strip()
+            status = str(report.get("status", "unknown"))
+            detail = f" Copper reply status: {status}."
+            if summary:
+                detail += f" {summary}"
+            raise RuntimeError("Copper did not create a KiCad project." + detail)
+    except Exception:
+        restore(root, snap)
+        for generated in root.rglob("*"):
+            if ".design_agent" not in generated.parts and (generated.is_file() or generated.is_symlink()):
+                generated.unlink()
+        raise
+    report["snapshot"] = str(snap)
+    save(state(root) / "last_report.json", report)
+    return report
+
 # ---------- suppliers: add a function here for DigiKey/Mouser ----------
 def search_lcsc(query, package=""):
     params = {"q": query, "limit": 25, "full": "true", **({"package": package} if package else {})}
@@ -158,7 +236,23 @@ def search_lcsc(query, package=""):
             price = json.loads(price)
         if isinstance(price, list):
             price = price[0].get("price") if price else None
-        out.append({"lcsc": f"C{c['lcsc']}", "mpn": c.get("mfr", ""), "package": c.get("package", ""),
+        lcsc = str(c.get("lcsc", "")).upper()
+        out.append({"lcsc": lcsc if lcsc.startswith("C") else f"C{lcsc}",
+                    "mpn": c.get("mfr", ""), "package": c.get("package", ""),
                     "stock": c.get("stock", 0), "price": price,
                     "basic": bool(c.get("is_basic") or c.get("basic"))})
     return sorted(out, key=lambda p: (not p["basic"], -(p["stock"] or 0)))
+
+def lookup_lcsc(identifier):
+    """Resolve one LCSC number or manufacturer part number to an exact catalog result."""
+    identifier = str(identifier).strip()
+    if not identifier:
+        raise ValueError("Enter an LCSC number or manufacturer part number.")
+    candidates = search_lcsc(identifier)
+    wanted = identifier.upper()
+    if wanted.isdigit():
+        wanted = f"C{wanted}"
+    for part in candidates:
+        if part["lcsc"].upper() == wanted or part["mpn"].strip().upper() == wanted:
+            return part
+    raise LookupError(f"No exact LCSC catalog result found for {identifier}.")
