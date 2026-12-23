@@ -6,6 +6,7 @@
   <title>KiCad Design Agent</title>
   <link rel="icon" type="image/svg+xml" href="/web/favicon.svg">
   <link rel="stylesheet" href="/web/style.css">
+<style>.wb-table{width:100%;border-collapse:collapse}.wb-table td,.wb-table th{padding:6px 8px;border-bottom:1px solid #8884;text-align:left;vertical-align:top}.wb-table tr[data-part]{cursor:pointer}</style>
 </head>
 <body>
   <header class="topbar">
@@ -17,6 +18,7 @@
       <span id="ai-dot" class="status-dot"></span>
       <span id="ai-status">Connect a project to check OpenCode</span>
     </div>
+    <button id="open-ai-inspector" class="button button-secondary" type="button">AI communication</button>
   </header>
 
   <div class="project-strip">
@@ -24,6 +26,7 @@
       <span>PROJECT FOLDER</span>
       <input id="project-path" type="text" placeholder="C:\Users\you\Documents\KiCad\project\radio\avax">
     </label>
+    <button id="browse-project" class="button button-secondary">Browse…</button>
     <label class="password">
       <span>OPENCODE PASSWORD</span>
       <input id="password" type="password" autocomplete="current-password" placeholder="Optional if set in environment">
@@ -40,7 +43,8 @@
   <div class="shell">
     <aside class="sidebar">
       <div class="side-label">WORKSPACE</div>
-      <button class="nav-item active" data-panel="chat"><span>◉</span> Agent chat</button>
+      <button class="nav-item active" data-panel="workbench"><span>▦</span> Project parts</button>
+      <button class="nav-item" data-panel="chat"><span>◉</span> Agent chat</button>
       <button class="nav-item" data-panel="parts"><span>⌕</span> Parts finder</button>
       <button class="nav-item" data-panel="design"><span>▤</span> Design spec</button>
       <button class="nav-item" data-panel="execute"><span>▷</span> Review &amp; apply</button>
@@ -52,7 +56,21 @@
     </aside>
 
     <main>
-      <section id="panel-chat" class="panel active">
+      <section id="panel-workbench" class="panel active">
+        <div class="page-heading"><div><p class="eyebrow">FROM YOUR SCHEMATIC</p><h1>Project parts</h1><p class="muted">Open a project, load its parts, then click one.</p></div><button id="wb-load" class="button button-primary">Load parts</button></div>
+        <div class="card" style="overflow-x:auto"><table id="wb-parts" class="wb-table"></table></div>
+        <div id="wb-detail" class="card hidden" style="overflow-x:auto">
+          <h2 id="wb-title"></h2>
+          <select id="wb-supplier" aria-label="Supplier"></select>
+          <input id="wb-note" aria-label="Constraint" placeholder="Constraint for the AI, e.g. -40 to 85 C">
+          <button id="wb-info" class="button button-secondary">Supplier info</button>
+          <button id="wb-equivalent" class="button button-primary">Find equivalent</button>
+          <p id="wb-message" class="muted"></p>
+          <table id="wb-result" class="wb-table"></table>
+          <pre id="wb-evaluation" class="report-box hidden"></pre>
+        </div>
+      </section>
+      <section id="panel-chat" class="panel">
         <div class="page-heading">
           <div><p class="eyebrow">YOUR DESIGN PARTNER</p><h1>What are we working on?</h1>
             <p class="muted">Ask about your project, request LCSC parts, find alternatives, or describe a new design or upgrade.</p></div>
@@ -115,7 +133,22 @@
       <section id="panel-design" class="panel">
         <div class="page-heading"><div><p class="eyebrow">ENGINEERING INPUT</p><h1>Design specification</h1><p class="muted">Review these inputs. Locking a spec records your approval; changing it later requires re-approval.</p></div></div>
         <div class="card spec-card">
-          <label class="json-label"><span>SPECIFICATION · JSON</span><textarea id="spec-json" rows="18" spellcheck="false"></textarea></label>
+          <div class="section-title">
+            <div><p class="eyebrow">PROJECT-DERIVED CONSTRAINTS</p><h2>Board outline &amp; copper stack</h2></div>
+            <button id="refresh-project-spec" class="button button-secondary" type="button">Re-read KiCad</button>
+          </div>
+          <p id="project-facts" class="muted">Open a project to extract its current board facts.</p>
+          <div class="spec-fields">
+            <label><span>BOARD WIDTH · MM</span><input id="spec-width" inputmode="decimal"></label>
+            <label><span>BOARD HEIGHT · MM</span><input id="spec-height" inputmode="decimal"></label>
+            <label><span>COPPER LAYERS</span><input id="spec-layers" inputmode="numeric"></label>
+            <label class="wide"><span>COPPER LAYER NAMES · COMMA-SEPARATED</span><input id="spec-layer-names" placeholder="F.Cu, In1.Cu, In2.Cu, B.Cu"></label>
+            <label><span>BOARD THICKNESS · MM</span><input id="spec-thickness" inputmode="decimal"></label>
+            <label><span>MIN TRACK CLEARANCE · MM</span><input id="spec-clearance" inputmode="decimal"></label>
+            <label><span>MIN TRACK WIDTH · MM</span><input id="spec-track-width" inputmode="decimal"></label>
+            <label><span>MIN DRILL · MM</span><input id="spec-drill" inputmode="decimal"></label>
+          </div>
+          <label class="json-label"><span>FULL SPECIFICATION · JSON</span><textarea id="spec-json" rows="18" spellcheck="false"></textarea></label>
           <div class="section-footer"><span id="spec-gate" class="gate-label">Spec not locked</span><button id="lock-spec" class="button button-primary">Save &amp; lock spec</button></div>
         </div>
       </section>
@@ -132,6 +165,25 @@
       <div id="toast" class="toast hidden"></div>
     </main>
   </div>
+  <aside id="ai-inspector" class="ai-inspector hidden" aria-label="AI communication inspector">
+    <header id="ai-inspector-handle" class="inspector-header">
+      <div><strong>AI communication</strong><small id="inspector-status">No request awaiting review</small></div>
+      <button id="close-ai-inspector" class="inspector-close" type="button" aria-label="Close communication inspector">×</button>
+    </header>
+    <div class="inspector-content">
+      <label><span>OUTGOING TASK · YAML</span><textarea id="inspector-task" rows="14" spellcheck="false"></textarea></label>
+      <div class="inspector-actions">
+        <button id="inspector-send" class="button button-primary" type="button" disabled>Send to AI</button>
+        <button id="inspector-cancel" class="button button-secondary" type="button" disabled>Cancel request</button>
+      </div>
+      <label><span>AI RESPONSE / STATUS</span><pre id="inspector-response" class="report-box">Waiting for an AI request.</pre></label>
+      <details>
+        <summary>Recent communication</summary>
+        <div id="inspector-history" class="inspector-history"></div>
+      </details>
+    </div>
+  </aside>
   <script src="/web/app.js" defer></script>
+  <script src="/web/Workbench.js" defer></script>
 </body>
 </html>

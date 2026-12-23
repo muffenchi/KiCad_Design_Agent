@@ -4,6 +4,8 @@ A local FastAPI web app between you, OpenCode, Copper MCP, and your KiCad projec
 
 The app runs on `127.0.0.1` and opens in your browser. It sends prompts and selected project context to the OpenCode server and model provider you configure; it does not use a separate hosted application service. A live end-to-end run with your OpenCode/Copper setup has not yet been verified, so start with a copy of a project.
 
+Repository ignore rules exclude Python bytecode, logs, and local test files. The test suite remains in your local `tests/` folder but is not tracked by Git.
+
 ## 1. Goal
 
 Keep the engineer in control while making OpenCode useful from one app:
@@ -87,9 +89,11 @@ Each structured design run starts a fresh session and sends only the spec and ap
 
 - **Agent chat:** ask project questions, describe new designs/upgrades, or request part searches and alternatives. A design request becomes an editable spec suggestion; it is not applied automatically.
 - **Parts finder:** search by keyword, package, LCSC number, or MPN. Compare selected catalog records with AI rationale, then add a part to a draft BOM with its design role.
-- **Design spec:** edit and lock project constraints.
+- **Project parts:** inspect schematic components and supplier candidates. **Use this** stages a candidate in the BOM, **Evaluate this part** requests a read-only review, and **Update schematic** stages a replacement request for the selected references.
+- **Design spec:** KiCad board dimensions, copper layers, and available routing constraints are extracted on project open. Edit the width, height, layer count/names, and other constraints before locking the spec.
 - **Review & apply:** run a read-only plan, apply only after the spec and BOM are approved, run local ERC/DRC, or restore the previous apply snapshot.
 - **New project:** ask Copper to initialize a new/empty folder. This requires a working Copper `project_create` tool and its permission; if unavailable, create the empty KiCad project in KiCad first and open that folder.
+- **AI communication inspector:** a movable, resizable window shows each outgoing YAML task before the AI receives it. Edit and send, or cancel; responses and recent exchanges remain visible in the window for the current app session.
 
 ## 6. Modes
 
@@ -104,6 +108,7 @@ Each structured design run starts a fresh session and sends only the spec and ap
 Checked by the app:
 
 - Apply needs a locked spec, an approved BOM and your confirmation.
+- Part substitution actions only stage BOM/spec changes. Updating the schematic still requires locking the spec, approving the BOM, reviewing a plan, and explicitly confirming Apply.
 - Only approved parts are sent to the AI.
 - A snapshot is taken before every run.
 - Read-only runs use OpenCode's `plan` agent, and changed KiCad files are restored.
@@ -163,7 +168,7 @@ cd "C:\Users\<you>\Documents\PlatformIO\Projects\KiCad_Design_Agent"
 python app.py
 ```
 
-4. Open `http://127.0.0.1:8000` in your browser. Enter the KiCad project folder (the directory containing `.kicad_pro` and any project-level `opencode.json`), enter the OpenCode password, and click **Open project**. The status line reports OpenCode and Copper connection state. `opencode-py "..."` is a separate CLI test; this app talks to the authenticated OpenCode v2 HTTP API at `/api`.
+4. Open `http://127.0.0.1:8000` in your browser. Click **Browse…** to choose the KiCad project folder (the directory containing `.kicad_pro` and any project-level `opencode.json`), enter the OpenCode password, and click **Open project**. The picker is a native folder dialog on the computer running this local app. Start `opencode serve` from the same project folder so OpenCode loads that project's MCP configuration. The status line reports OpenCode and Copper connection state. `opencode-py "..."` is a separate CLI test; this app talks to the authenticated OpenCode v2 HTTP API at `/api`.
 
 ### First session
 
@@ -186,7 +191,7 @@ For a new design, use **New project** to ask Copper to initialize the selected e
 | `OPENCODE_SERVER_USERNAME` | OpenCode v2 server username | `opencode` |
 | `OPENCODE_SERVER_PASSWORD` | OpenCode v2 server password; can instead be entered in the browser | Empty |
 | `OPENCODE_MODEL` | `provider/model` to use | Server default |
-| `KICAD_CLI` | Full path to `kicad-cli` | Found on PATH |
+| `KICAD_CLI` | Full path to `kicad-cli` | Found on PATH or standard Windows KiCad installation |
 | `KICAD_AGENT_PORT` | Local web app port | `8000` |
 
 Windows PowerShell example:
@@ -212,7 +217,7 @@ export KICAD_CLI="/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"
 | Reply status is `unparsed` | The model did not return YAML. Read `raw` in the report or try another model. |
 | A run does not finish | It may be waiting for a tool permission. Check your OpenCode permission settings. The app waits up to 30 minutes. |
 
-The rotating application log is `%LOCALAPPDATA%\KiCadDesignAgent\app.log` on Windows. It is created when the Python app starts—not by `opencode serve`. It records server health, provider/MCP checks and errors; it does not record passwords, chat prompts, or answers.
+The rotating application log is `%LOCALAPPDATA%\KiCadDesignAgent\app.log` on Windows. Each API operation also starts a separate timestamped log in this repository's `logs/` folder. Those run logs include OpenCode request stages, HTTP statuses and errors, but do not include passwords, prompts or AI answers. The communication inspector keeps request/response text in app memory for the current session; it does not add it to the diagnostic logs.
 
 ## 9. Project data
 
@@ -249,3 +254,16 @@ Also planned: AI-suggested part candidates, file diffs, a board summary (nets, l
 - Each change can be followed through the report and snapshot.
 
 Parts search uses jlcsearch, a community service. Confirm stock and datasheets on LCSC before ordering.
+## 12. Project parts and supplier APIs
+
+The **Project parts** screen exports the part list with `kicad-cli`, groups it, and shows supplier data for the part you click. Each exact supplier candidate has **Use this** (stage in the BOM), **Evaluate this part** (read-only AI review), and **Update schematic** (stage a replacement for the selected references). On opening the project, **Design spec** reads the board outline and copper layer stack from KiCad; re-read after changing the board in KiCad. On Windows, the app auto-detects KiCad under `Program Files`; elsewhere, put `kicad-cli` on `PATH` or set `KICAD_CLI`. Select the folder containing the project's `.kicad_pro` and `.kicad_sch` files. **Find equivalent** uses no AI for resistors and capacitors (a value and size search, so check ratings yourself). Other parts use one AI request, and each suggested number is looked up at the supplier.
+
+Set these before `python app.py`. LCSC needs no key.
+
+| Supplier | Variables | Optional |
+|---|---|---|
+| DigiKey | `DIGIKEY_CLIENT_ID`, `DIGIKEY_CLIENT_SECRET` | `DIGIKEY_SITE`, `DIGIKEY_CURRENCY` (NZ, NZD) |
+| Mouser | `MOUSER_API_KEY` | |
+| element14 | `ELEMENT14_API_KEY` | `ELEMENT14_STORE` (nz.element14.com) |
+
+Read-only requests no longer restore files automatically. If files change, you are told where the earlier copies are.

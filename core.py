@@ -7,6 +7,35 @@ import ai
 SUFFIXES = {".kicad_sch", ".kicad_pcb", ".kicad_pro", ".kicad_sym", ".kicad_mod", ".kicad_dru"}
 TABLES = {"sym-lib-table", "fp-lib-table"}
 
+def find_kicad_cli():
+    """Resolve the KiCad CLI from configuration, PATH, or standard Windows installs."""
+    configured = os.environ.get("KICAD_CLI")
+    if configured:
+        path = Path(configured).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"KICAD_CLI is set, but the executable does not exist: {path}")
+        return str(path.resolve())
+
+    executable = shutil.which("kicad-cli")
+    if executable:
+        return executable
+
+    if os.name == "nt":
+        roots = {
+            Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "KiCad",
+            Path(os.environ.get("ProgramW6432", r"C:\Program Files")) / "KiCad",
+            Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "KiCad",
+        }
+        candidates = [path for root in roots if root.is_dir()
+                     for path in root.glob("*/bin/kicad-cli.exe") if path.is_file()]
+        if candidates:
+            def version_key(path):
+                match = re.search(r"\d+(?:\.\d+)*", path.parent.parent.name)
+                return tuple(int(part) for part in match.group().split(".")) if match else ()
+
+            return str(max(candidates, key=version_key))
+    return None
+
 def state(root):
     d = Path(root) / ".design_agent"
     d.mkdir(exist_ok=True)
@@ -36,7 +65,7 @@ def approved(root, gate, *objs):
 def design_files(root):
     for p in Path(root).rglob("*"):
         parts = p.relative_to(root).parts
-        if p.is_file() and (p.suffix in SUFFIXES or p.name in TABLES) \
+        if p.is_file() and (p.suffix in SUFFIXES or p.name in TABLES) and not p.name.startswith("_autosave") \
                 and not any(x == ".design_agent" or x.endswith("-backups") for x in parts):
             yield p
 
@@ -78,10 +107,15 @@ def count_severities(node, out):
     return out
 
 def verify(root):
-    cli = os.environ.get("KICAD_CLI") or shutil.which("kicad-cli")
+    try:
+        cli = find_kicad_cli()
+    except FileNotFoundError as error:
+        return {"error": str(error)}
     pros = sorted(Path(root).glob("*.kicad_pro"))
-    if not cli or not pros:
-        return {"error": "kicad-cli (set KICAD_CLI) or .kicad_pro not found"}
+    if not pros:
+        return {"error": f"No .kicad_pro file was found in the project folder: {Path(root).resolve()}"}
+    if not cli:
+        return {"error": "kicad-cli was not found. Install KiCad or set KICAD_CLI to its full executable path."}
     result = {}
     for name, kind, ext, extra in (("erc", "sch", ".kicad_sch", []),
                                    ("drc", "pcb", ".kicad_pcb", ["--schematic-parity"])):
@@ -112,10 +146,13 @@ def execute(root, action, mode, spec, bom):
         bom = []  # only approved parts ever reach the agent
     task = {"mode": mode, "action": action, "project": str(Path(root).resolve()),
             "spec": {k: v for k, v in spec.items() if v},
-            "bom": [{k: p[k] for k in ("role", "lcsc", "mpn", "package", "note") if p.get(k)} for p in bom],
+            "bom": [{k: p[k] for k in (
+                "role", "supplier", "sku", "lcsc", "mpn", "package", "note", "references"
+            ) if p.get(k)} for p in bom],
             "rules": ["You may edit files inside the project." if write else "Read only: do not modify any file.",
                       "Use only parts in bom. Never substitute; list missing parts in open_questions.",
-                      "Set a symbol field named LCSC on every bom part you place.",
+                      "Record each part's manufacturer, MPN, and supplier SKU when available; set LCSC only when the approved BOM has an LCSC number.",
+                      "For bom entries with references, substitute only those schematic references and preserve their existing connectivity.",
                       "Use the Copper KiCad tools for schematic and PCB work.",
                       "In upgrade mode change only what spec.features requires.",
                       "Do not report ERC or DRC; the app runs them."]}
@@ -127,13 +164,11 @@ def execute(root, action, mode, spec, bom):
     finally:
         after = hashes(root)
         changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
-        if changed and not write:
-            restore(root, snap)
     report["actual_changes"] = changed
     if changed and not write:
-        report["violation"] = "Agent wrote during a read-only run; files were restored."
+        report["violation"] = f"Files changed during a read-only run (the agent, or a save in KiCad). Nothing was overwritten; earlier copies are in {snap}"
     if write:
-        ids, wanted = lcsc_ids(root), {p["lcsc"] for p in bom}
+        ids, wanted = lcsc_ids(root), {p["lcsc"] for p in bom if p.get("lcsc")}
         report["bom_check"] = {"unapproved_new": sorted(ids - ids_before - wanted),
                                "approved_but_missing": sorted(wanted - ids)}
         report["verify"] = verify(root)
@@ -168,8 +203,7 @@ def _read_only(root, operation):
         after = hashes(root)
         changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
         if changed:
-            restore(root, snap)
-            raise RuntimeError("Read-only chat changed KiCad files; changes were restored from a snapshot.")
+            raise RuntimeError(f"KiCad files changed during a read-only request. Nothing was overwritten; earlier copies are in {snap}")
     return result
 
 def create_project(root, name):
@@ -180,7 +214,7 @@ def create_project(root, name):
     if any(char in name for char in '<>:"/\\|?*') or name.strip() in {"", ".", ".."}:
         raise ValueError("Project name contains a character that is invalid in a KiCad project filename.")
     if root.exists():
-        if not root.is_dir() or any(root.iterdir()):
+        if not root.is_dir() or any(p.name != ".design_agent" for p in root.iterdir()):
             raise ValueError("Choose a new or empty project folder.")
     else:
         if not root.parent.is_dir():

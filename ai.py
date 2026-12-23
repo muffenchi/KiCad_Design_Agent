@@ -2,6 +2,12 @@
 import logging
 import os, re
 import sys
+import threading
+import contextvars
+import time
+import uuid
+from collections import deque
+from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -18,6 +24,13 @@ else:
     _state_dir = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
     _state_dir /= "kicad-design-agent"
 LOG_PATH = _state_dir / "app.log"
+RUN_LOG_DIR = Path(__file__).resolve().parent / "logs"
+_ACTIVE_RUN_ID = contextvars.ContextVar("kicad_design_agent_run_id", default=None)
+_OPERATOR_REVIEW = contextvars.ContextVar("kicad_design_agent_operator_review", default=False)
+_COMMUNICATION_LOCK = threading.Lock()
+_COMMUNICATION_PENDING = {}
+_COMMUNICATION_HISTORY = deque(maxlen=40)
+COMMUNICATION_TIMEOUT_SECONDS = 1800
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 LOGGER = logging.getLogger("kicad_design_agent")
 if not LOGGER.handlers:
@@ -39,6 +52,146 @@ def _safe_url(url):
     return urlunsplit((parts.scheme, host + port, parts.path, "", ""))
 
 LOGGER.info("Diagnostic logging initialized: log_file=%s opencode_url=%s", LOG_PATH, _safe_url(URL))
+
+class _RunLogFilter(logging.Filter):
+    def __init__(self, run_id):
+        super().__init__()
+        self.run_id = run_id
+
+    def filter(self, record):
+        return _ACTIVE_RUN_ID.get() == self.run_id
+
+@contextmanager
+def run_log(action, project=None):
+    """Write one API operation and its AI communication stages to a separate log."""
+    RUN_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    run_id = uuid.uuid4().hex[:12]
+    safe_action = re.sub(r"[^A-Za-z0-9_.-]+", "-", action).strip("-.")[:48] or "request"
+    log_path = RUN_LOG_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{run_id}-{safe_action}.log"
+    handler = logging.FileHandler(log_path, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    handler.addFilter(_RunLogFilter(run_id))
+    token = _ACTIVE_RUN_ID.set(run_id)
+    LOGGER.addHandler(handler)
+    started = time.monotonic()
+    LOGGER.info("RUN START id=%s action=%s project=%s log_file=%s",
+                run_id, action, str(Path(project).resolve()) if project else "<not selected>", log_path)
+    try:
+        yield run_id
+    except Exception:
+        LOGGER.exception("RUN FAILED id=%s action=%s", run_id, action)
+        raise
+    else:
+        LOGGER.info("RUN FINISHED id=%s action=%s elapsed_seconds=%.3f",
+                    run_id, action, time.monotonic() - started)
+    finally:
+        LOGGER.removeHandler(handler)
+        handler.close()
+        _ACTIVE_RUN_ID.reset(token)
+
+def set_operator_review_required(required):
+    """Require UI review for AI calls made during this request."""
+    return _OPERATOR_REVIEW.set(required)
+
+def reset_operator_review_required(token):
+    _OPERATOR_REVIEW.reset(token)
+
+def operator_review_required():
+    return _OPERATOR_REVIEW.get()
+
+def pending_communication():
+    with _COMMUNICATION_LOCK:
+        entries = reversed(tuple(_COMMUNICATION_PENDING.values()))
+        item = next((entry for entry in entries if entry["record"]["status"] == "awaiting"), None)
+        if item is None:
+            item = next((entry for entry in reversed(tuple(_COMMUNICATION_PENDING.values()))
+                         if entry["record"]["status"] == "sent"), None)
+        return dict(item["record"]) if item else None
+
+def communication_history():
+    with _COMMUNICATION_LOCK:
+        return [dict(record) for record in _COMMUNICATION_HISTORY]
+
+def resolve_communication(request_id, decision, task_yaml=""):
+    """Approve an edited YAML task or cancel the waiting AI request."""
+    with _COMMUNICATION_LOCK:
+        pending = _COMMUNICATION_PENDING.get(request_id)
+        if not pending or pending["record"]["status"] != "awaiting":
+            raise LookupError("This AI request is no longer waiting for review.")
+        record = pending["record"]
+        if decision == "cancel":
+            record["status"] = "cancelled"
+            pending["event"].set()
+            return dict(record)
+        if decision != "send":
+            raise ValueError("Decision must be send or cancel.")
+        if not task_yaml.strip() or len(task_yaml) > 50_000:
+            raise ValueError("The edited YAML task must be between 1 and 50000 characters.")
+        try:
+            task = yaml.safe_load(task_yaml)
+        except yaml.YAMLError as error:
+            raise ValueError(f"Invalid YAML: {error}") from error
+        if not isinstance(task, dict):
+            raise ValueError("The AI task must be a YAML mapping.")
+        immutable = {"action", "mode", "project", "rules"}
+        original = pending["original_task"]
+        for key in immutable:
+            if task.get(key) != original.get(key):
+                raise ValueError(f"The '{key}' control field cannot be changed in the inspector.")
+        normalized = yaml.safe_dump(task, sort_keys=False, allow_unicode=True)
+        record["task_yaml"] = normalized
+        record["status"] = "sent"
+        record["sent_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        pending["approved_task"] = task
+        pending["event"].set()
+        return dict(record)
+
+def _review_task(task, operation):
+    """Pause structured AI work until the operator approves or edits its YAML input."""
+    if not _OPERATOR_REVIEW.get():
+        return task, None
+    request_id = uuid.uuid4().hex[:12]
+    record = {
+        "id": request_id,
+        "operation": operation,
+        "status": "awaiting",
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "task_yaml": yaml.safe_dump(task, sort_keys=False, allow_unicode=True),
+        "response": "",
+        "error": "",
+    }
+    pending = {"record": record, "original_task": dict(task),
+               "approved_task": None, "event": threading.Event()}
+    with _COMMUNICATION_LOCK:
+        _COMMUNICATION_PENDING[request_id] = pending
+        _COMMUNICATION_HISTORY.append(record)
+    LOGGER.info("AI communication awaiting operator review: request_id=%s operation=%s",
+                request_id, operation)
+    if not pending["event"].wait(COMMUNICATION_TIMEOUT_SECONDS):
+        with _COMMUNICATION_LOCK:
+            record["status"] = "timed_out"
+            _COMMUNICATION_PENDING.pop(request_id, None)
+        raise TimeoutError("Timed out waiting for the operator to review the AI request.")
+    if record["status"] == "cancelled":
+        with _COMMUNICATION_LOCK:
+            _COMMUNICATION_PENDING.pop(request_id, None)
+        raise RuntimeError("AI request cancelled by the operator.")
+    LOGGER.info("AI communication approved by operator: request_id=%s operation=%s",
+                request_id, operation)
+    return pending["approved_task"], request_id
+
+def _finish_communication(request_id, *, response="", error=""):
+    if not request_id:
+        return
+    with _COMMUNICATION_LOCK:
+        pending = _COMMUNICATION_PENDING.pop(request_id, None)
+        if not pending:
+            return
+        record = pending["record"]
+        record["response"] = response
+        record["error"] = error
+        record["status"] = "failed" if error else "completed"
+        record["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
 
 REPLY_FORMAT = """
 # Reply with YAML only, no prose, quoting every string, with exactly these keys:
@@ -100,7 +253,10 @@ def _request_json(c, method, path, *, project=None, body=None, params=None):
     query = dict(params or {})
     if project and path in {"mcp", "provider"}:
         query["location[directory]"] = str(Path(project).resolve())
+    LOGGER.info("OpenCode API request started: method=%s endpoint=%s", method, path)
     response = c.request(method, path, json=body, params=query or None)
+    LOGGER.info("OpenCode API response received: endpoint=%s status=%s",
+                path, response.status_code)
     response.raise_for_status()
     if response.status_code == 204:
         return None
@@ -191,12 +347,20 @@ def _run_prompt(project, prompt, agent, session_id=None):
     try:
         with client() as c:
             if session_id is None:
+                LOGGER.info("OpenCode session creation started: directory=%s", directory)
                 created = _request_json(c, "POST", "session", body=session_body)
                 session_id = created.get("data", {}).get("id")
                 if not session_id:
                     raise RuntimeError("OpenCode did not return a session ID.")
+                LOGGER.info("OpenCode session created: session=%s", session_id)
+            else:
+                LOGGER.info("Reusing OpenCode session: session=%s", session_id)
+            LOGGER.info("OpenCode prompt submission started: session=%s", session_id)
             _request_json(c, "POST", f"session/{session_id}/prompt", body={"text": prompt})
+            LOGGER.info("OpenCode prompt submitted: session=%s", session_id)
+            LOGGER.info("Waiting for OpenCode session: session=%s", session_id)
             _request_json(c, "POST", f"experimental/session/{session_id}/wait")
+            LOGGER.info("OpenCode session completed: session=%s", session_id)
             messages = _request_json(
                 c, "GET", f"session/{session_id}/message",
                 params={"type": "assistant", "order": "desc", "limit": "10"})
@@ -220,15 +384,23 @@ def _run_prompt(project, prompt, agent, session_id=None):
     if not answer.strip():
         LOGGER.error("OpenCode returned no assistant text: directory=%s session=%s", directory, session_id)
         raise RuntimeError("OpenCode returned no text in its assistant response.")
-    LOGGER.info("OpenCode prompt completed: directory=%s session=%s", directory, session_id)
+    LOGGER.info("OpenCode prompt completed: directory=%s session=%s response_chars=%s",
+                directory, session_id, len(answer))
     return session_id, answer
 
 def chat(project, prompt, session_id=None):
     """Send a read-only chat message in the selected project's OpenCode session."""
-    text = ("Answer the user's question directly. This chat is read-only; do not modify "
-            "project files. Use available MCP tools to inspect the selected project when useful.\n\n"
-            f"{prompt}")
-    return _run_prompt(project, text, "plan", session_id)
+    reviewed, communication_id = _review_task({"message": prompt}, "Project question")
+    try:
+        text = ("Answer the user's question directly. This chat is read-only; do not modify "
+                "project files. Use available MCP tools to inspect the selected project when useful.\n\n"
+                f"{reviewed['message']}")
+        next_session, answer = _run_prompt(project, text, "plan", session_id)
+    except Exception as error:
+        _finish_communication(communication_id, error=f"{type(error).__name__}: {error}")
+        raise
+    _finish_communication(communication_id, response=answer)
+    return next_session, answer
 
 def parse_yaml_mapping(answer):
     """Parse a model response that must be one YAML mapping."""
@@ -241,20 +413,28 @@ def parse_yaml_mapping(answer):
         raise RuntimeError("The AI response must be a YAML mapping.")
     return data
 
-def structured(project, task, format_prompt, agent="plan", session_id=None):
+def structured(project, task, format_prompt, agent="plan", session_id=None, operation="Structured AI request"):
     """Send a bounded YAML task and require a YAML mapping in the response."""
-    text = yaml.safe_dump(task, sort_keys=False, allow_unicode=True)
-    prompt = (f"{format_prompt.strip()}\n\nTASK (YAML):\n{text}\n"
-              "\nFollow the requested schema exactly. Do not add prose outside YAML.")
-    next_session_id, answer = _run_prompt(project, prompt, agent, session_id)
-    return next_session_id, parse_yaml_mapping(answer)
+    reviewed, communication_id = _review_task(task, operation)
+    try:
+        text = yaml.safe_dump(reviewed, sort_keys=False, allow_unicode=True)
+        prompt = (f"{format_prompt.strip()}\n\nTASK (YAML):\n{text}\n"
+                  "\nFollow the requested schema exactly. Do not add prose outside YAML.")
+        next_session_id, answer = _run_prompt(project, prompt, agent, session_id)
+        result = parse_yaml_mapping(answer)
+    except Exception as error:
+        _finish_communication(communication_id, error=f"{type(error).__name__}: {error}")
+        raise
+    _finish_communication(communication_id, response=answer)
+    return next_session_id, result
 
 def classify_message(project, message, session_id=None):
     """Classify one user request into a small, explicit web-app workflow."""
     task = {"user_request": message,
             "project_context": "Use project MCP tools only if answering requires inspection. "
                                "Do not modify project files."}
-    next_session_id, intent = structured(project, task, INTENT_PROMPT, "plan", session_id)
+    next_session_id, intent = structured(
+        project, task, INTENT_PROMPT, "plan", session_id, "Classify operator request")
     allowed = {"answer", "search_parts", "alternatives", "design_request"}
     action = intent.get("action")
     if action not in allowed:
@@ -276,19 +456,26 @@ def classify_message(project, message, session_id=None):
 def review_parts(project, request, parts, session_id=None):
     """Ask the AI to compare only the catalog facts returned by the supplier."""
     task = {"user_request": request, "catalog_candidates": parts}
-    return structured(project, task, PART_REVIEW_PROMPT, "plan", session_id)
+    return structured(project, task, PART_REVIEW_PROMPT, "plan", session_id, "Compare catalog candidates")
 
 def suggest_alternatives(project, identifier, session_id=None):
     """Request alternatives through Copper and return their source identifiers."""
     task = {"reference_part": identifier}
-    return structured(project, task, ALTERNATIVES_PROMPT, "plan", session_id)
+    return structured(project, task, ALTERNATIVES_PROMPT, "plan", session_id, "Find part alternatives")
 
 def ask(project, task, agent):
     """Send the task as YAML and return the AI's YAML reply as a dict."""
-    folder = Path(project) / ".design_agent"
-    text = yaml.safe_dump(task, sort_keys=False, allow_unicode=True)
-    (folder / "task.yaml").write_text(text, "utf-8")
-    session_id, answer = _run_prompt(project, text + REPLY_FORMAT, agent)
+    operation = f"KiCad {task.get('action', 'design')} workflow"
+    reviewed, communication_id = _review_task(task, operation)
+    try:
+        folder = Path(project) / ".design_agent"
+        text = yaml.safe_dump(reviewed, sort_keys=False, allow_unicode=True)
+        (folder / "task.yaml").write_text(text, "utf-8")
+        session_id, answer = _run_prompt(project, text + REPLY_FORMAT, agent)
+    except Exception as error:
+        _finish_communication(communication_id, error=f"{type(error).__name__}: {error}")
+        raise
+    _finish_communication(communication_id, response=answer)
     reply = parse(answer)
     reply["session_id"] = session_id
     (folder / "reply.yaml").write_text(yaml.safe_dump(reply, sort_keys=False, allow_unicode=True), "utf-8")

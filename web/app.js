@@ -3,22 +3,28 @@ const state = {
   spec: {},
   bom: [],
   gates: { spec_locked: false, bom_approved: false, apply_ready: false },
+  extractedProject: {},
   parts: new Map(),
   selected: new Set(),
   mode: "review",
+  pendingCommunication: null,
+  communicationHistory: [],
+  communicationSignature: "",
 };
 
 const $ = (selector) => document.querySelector(selector);
 const conversation = $("#conversation");
 
 async function api(path, options = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-KiCad-Agent": "local-ui",
+    "X-AI-Review": "true",
+    ...(options.headers || {}),
+  };
   const response = await fetch(path, {
-    headers: {
-      "Content-Type": "application/json",
-      "X-KiCad-Agent": "local-ui",
-      ...(options.headers || {}),
-    },
     ...options,
+    headers,
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.detail || `Request failed (${response.status})`);
@@ -57,6 +63,7 @@ function setBusy(button, busy, label) {
 function applyStatus(data) {
   state.project = data.project;
   state.spec = data.spec || {};
+  state.extractedProject = data.extracted_project || {};
   state.bom = data.bom || [];
   state.gates = data.gates || state.gates;
   state.mode = data.mode || state.mode;
@@ -70,11 +77,189 @@ function applyStatus(data) {
     ? `OpenCode ${ai.version || "ready"} · Copper ${ai.mcp?.copper || ai.mcp_error || "not listed"}`
     : ai.error || "Connect a project to check OpenCode";
   $("#spec-json").value = JSON.stringify(state.spec, null, 2);
+  renderSpecFields(state.spec);
+  renderProjectFacts(state.extractedProject);
   $("#spec-gate").textContent = state.gates.spec_locked ? "Spec locked" : "Spec not locked";
   $("#spec-gate").classList.toggle("gate-ready", Boolean(state.gates.spec_locked));
   updateGates();
   renderBom();
 }
+
+function renderSpecFields(spec) {
+  const dimensions = String(spec.board_mm || "").match(/^\s*(\d+(?:\.\d+)?)\s*[xX×]\s*(\d+(?:\.\d+)?)\s*$/);
+  $("#spec-width").value = dimensions?.[1] || "";
+  $("#spec-height").value = dimensions?.[2] || "";
+  $("#spec-layers").value = spec.layers || "";
+  $("#spec-layer-names").value = Array.isArray(spec.layer_names) ? spec.layer_names.join(", ") : "";
+  $("#spec-thickness").value = spec.board_thickness_mm ?? "";
+  $("#spec-clearance").value = spec.min_track_clearance_mm ?? "";
+  $("#spec-track-width").value = spec.min_track_width_mm ?? "";
+  $("#spec-drill").value = spec.min_drill_diameter_mm ?? "";
+}
+
+function renderProjectFacts(facts) {
+  const projectName = facts.project_name || "Project facts unavailable";
+  const board = facts.board || {};
+  const dimensions = board.width_mm && board.height_mm
+    ? `${board.width_mm} × ${board.height_mm} mm`
+    : "outline dimensions unavailable";
+  const layers = facts.copper_layers?.length ? facts.copper_layers.join(", ") : "copper layers unavailable";
+  const errors = facts.errors?.length ? ` · ${facts.errors.join(" ")}` : "";
+  $("#project-facts").textContent = `${projectName} · ${dimensions} · ${layers}${errors}`;
+}
+
+function invalidateSpecApproval() {
+  state.gates.spec_locked = false;
+  state.gates.bom_approved = false;
+  $("#spec-gate").textContent = "Spec changed · lock again";
+  $("#spec-gate").classList.remove("gate-ready");
+  updateGates();
+}
+
+function syncSpecFieldsToJson() {
+  let spec;
+  try { spec = JSON.parse($("#spec-json").value || "{}"); }
+  catch { return; }
+  const width = $("#spec-width").value.trim();
+  const height = $("#spec-height").value.trim();
+  spec.board_mm = width && height ? `${width} x ${height}` : "";
+  spec.layers = $("#spec-layers").value.trim();
+  spec.layer_names = $("#spec-layer-names").value.split(",").map((name) => name.trim()).filter(Boolean);
+  spec.board_thickness_mm = $("#spec-thickness").value.trim();
+  spec.min_track_clearance_mm = $("#spec-clearance").value.trim();
+  spec.min_track_width_mm = $("#spec-track-width").value.trim();
+  spec.min_drill_diameter_mm = $("#spec-drill").value.trim();
+  $("#spec-json").value = JSON.stringify(spec, null, 2);
+  invalidateSpecApproval();
+}
+
+function showInspector() {
+  $("#ai-inspector").classList.remove("hidden");
+}
+
+function renderCommunicationHistory(history) {
+  const signature = JSON.stringify(history);
+  if (signature === state.communicationSignature) return;
+  state.communicationSignature = signature;
+  const container = $("#inspector-history");
+  container.replaceChildren();
+  for (const record of history.slice().reverse()) {
+    const item = document.createElement("article");
+    item.className = "communication-entry";
+    const title = document.createElement("strong");
+    title.textContent = `${record.operation} · ${record.status}`;
+    const task = document.createElement("pre");
+    task.textContent = record.task_yaml || "";
+    const response = document.createElement("pre");
+    response.textContent = record.error || record.response || "";
+    item.append(title, task, response);
+    container.append(item);
+  }
+}
+
+async function pollCommunication() {
+  try {
+    const data = await api("/api/communication");
+    const pending = data.pending;
+    const changedRequest = pending && pending.id !== state.pendingCommunication?.id;
+    state.communicationHistory = data.history || [];
+    if (pending) {
+      if (changedRequest) {
+        state.pendingCommunication = pending;
+        $("#inspector-task").value = pending.task_yaml;
+        $("#inspector-response").textContent = pending.status === "sent"
+          ? "Approved. Waiting for the AI response…"
+          : "Review the YAML, edit if needed, then send or cancel.";
+        showInspector();
+      }
+      const awaitingReview = pending.status === "awaiting";
+      $("#inspector-status").textContent = `${pending.operation} · ${awaitingReview ? "waiting for approval" : "AI response in progress"}`;
+      $("#inspector-send").disabled = !awaitingReview;
+      $("#inspector-send").textContent = "Send to AI";
+      $("#inspector-cancel").disabled = !awaitingReview;
+      $("#open-ai-inspector").textContent = awaitingReview ? "AI communication · review" : "AI communication · working";
+    } else {
+      if (state.pendingCommunication) {
+        const completed = state.communicationHistory.find((entry) => entry.id === state.pendingCommunication.id);
+        if (completed) {
+          $("#inspector-status").textContent = `${completed.operation} · ${completed.status}`;
+          $("#inspector-response").textContent = completed.error || completed.response || completed.status;
+          $("#inspector-task").value = completed.task_yaml || "";
+        }
+        state.pendingCommunication = null;
+      }
+      $("#inspector-send").disabled = true;
+      $("#inspector-cancel").disabled = true;
+      $("#open-ai-inspector").textContent = "AI communication";
+      if (!state.communicationHistory.length) {
+        $("#inspector-status").textContent = "No request awaiting review";
+      }
+    }
+    renderCommunicationHistory(state.communicationHistory);
+  } catch (error) {
+    if (!pollCommunication.lastError) toast(`Communication inspector: ${error.message}`);
+    pollCommunication.lastError = error.message;
+  }
+}
+
+$("#open-ai-inspector").addEventListener("click", showInspector);
+$("#close-ai-inspector").addEventListener("click", () => $("#ai-inspector").classList.add("hidden"));
+
+$("#inspector-send").addEventListener("click", async () => {
+  const pending = state.pendingCommunication;
+  if (!pending) return;
+  const button = $("#inspector-send");
+  button.disabled = true;
+  button.textContent = "Sending…";
+  try {
+    await api(`/api/communication/${encodeURIComponent(pending.id)}`, {
+      method: "POST",
+      body: JSON.stringify({ decision: "send", task_yaml: $("#inspector-task").value }),
+    });
+    $("#inspector-response").textContent = "Approved. Waiting for the AI response…";
+    $("#inspector-cancel").disabled = true;
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = "Send to AI";
+    toast(error.message);
+  }
+});
+
+$("#inspector-cancel").addEventListener("click", async () => {
+  const pending = state.pendingCommunication;
+  if (!pending) return;
+  try {
+    await api(`/api/communication/${encodeURIComponent(pending.id)}`, {
+      method: "POST",
+      body: JSON.stringify({ decision: "cancel" }),
+    });
+    $("#inspector-response").textContent = "Request cancelled.";
+    $("#inspector-send").disabled = true;
+    $("#inspector-cancel").disabled = true;
+  } catch (error) { toast(error.message); }
+});
+
+{
+  const panel = $("#ai-inspector");
+  const handle = $("#ai-inspector-handle");
+  let drag = null;
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.target.closest("button")) return;
+    const rect = panel.getBoundingClientRect();
+    drag = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    handle.setPointerCapture(event.pointerId);
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    panel.style.left = `${Math.max(0, Math.min(window.innerWidth - 160, event.clientX - drag.x))}px`;
+    panel.style.top = `${Math.max(0, Math.min(window.innerHeight - 70, event.clientY - drag.y))}px`;
+    panel.style.right = "auto";
+  });
+  handle.addEventListener("pointerup", () => { drag = null; });
+  handle.addEventListener("pointercancel", () => { drag = null; });
+}
+
+setInterval(pollCommunication, 900);
 
 function updateGates() {
   const list = $("#gate-list");
@@ -224,6 +409,19 @@ async function loadStatus() {
   try { applyStatus(await api("/api/status")); }
   catch (error) { toast(error.message); }
 }
+
+$("#browse-project").addEventListener("click", async () => {
+  const button = $("#browse-project");
+  setBusy(button, true, "Opening…");
+  try {
+    const result = await api("/api/project/browse", {
+      method: "POST",
+      body: JSON.stringify({ initial_dir: $("#project-path").value.trim() }),
+    });
+    if (result.path) $("#project-path").value = result.path;
+  } catch (error) { toast(error.message); }
+  finally { setBusy(button, false); }
+});
 
 $("#open-project").addEventListener("click", async () => {
   const button = $("#open-project");
@@ -378,6 +576,7 @@ $("#approve-bom").addEventListener("click", async () => {
 
 $("#lock-spec").addEventListener("click", async () => {
   try {
+    syncSpecFieldsToJson();
     const spec = JSON.parse($("#spec-json").value);
     const data = await api("/api/spec", { method: "PUT", body: JSON.stringify({ spec }) });
     state.spec = data.spec;
@@ -390,11 +589,30 @@ $("#lock-spec").addEventListener("click", async () => {
 });
 
 $("#spec-json").addEventListener("input", () => {
-  state.gates.spec_locked = false;
-  state.gates.bom_approved = false;
-  $("#spec-gate").textContent = "Spec changed · lock again";
-  $("#spec-gate").classList.remove("gate-ready");
-  updateGates();
+  try { renderSpecFields(JSON.parse($("#spec-json").value)); }
+  catch { /* The operator may still be editing incomplete JSON. */ }
+  invalidateSpecApproval();
+});
+
+["#spec-width", "#spec-height", "#spec-layers", "#spec-layer-names", "#spec-thickness",
+  "#spec-clearance", "#spec-track-width", "#spec-drill"].forEach((selector) => {
+  $(selector).addEventListener("input", syncSpecFieldsToJson);
+});
+
+$("#refresh-project-spec").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  setBusy(button, true, "Reading…");
+  try {
+    const data = await api("/api/project/spec/refresh", { method: "POST", body: "{}" });
+    state.spec = data.spec;
+    state.extractedProject = data.extracted_project;
+    $("#spec-json").value = JSON.stringify(state.spec, null, 2);
+    renderSpecFields(state.spec);
+    renderProjectFacts(state.extractedProject);
+    invalidateSpecApproval();
+    toast("KiCad board facts refreshed. Review the editable specification.");
+  } catch (error) { toast(error.message); }
+  finally { setBusy(button, false); }
 });
 
 $("#workflow-mode").addEventListener("change", async (event) => {
