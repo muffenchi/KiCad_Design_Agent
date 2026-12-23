@@ -211,6 +211,14 @@ def _require_project() -> Path:
     return state.project
 
 
+def _is_new_project_request(message: str) -> bool:
+    text = message.casefold()
+    creation_verb = r"\b(create|make|start|initialize|set\s+up|build)\b"
+    new_project = re.search(r"\b(new|another|fresh|empty)\s+(?:(?:kicad|pcb)\s+)?project\b", text)
+    explicit_project = re.search(r"\b(create|initialize|set\s+up)\b.{0,30}\bproject\b", text)
+    return bool((new_project and re.search(creation_verb, text)) or explicit_project)
+
+
 app.include_router(workbench.build_router(_require_project))
 
 
@@ -357,10 +365,19 @@ def create_project(request: ProjectCreateRequest):
 
 @app.post("/api/message")
 def send_message(request: MessageRequest):
-    project = _require_project()
     message = request.message.strip()
     if not message:
         raise HTTPException(status_code=400, detail="Enter a message.")
+    if _is_new_project_request(message):
+        return {
+            "action": "create_project",
+            "message": (
+                "I can initialize a blank KiCad project. Choose a new or empty destination "
+                "folder and enter the project name in the New project panel. Click "
+                "\"Create with Copper\" and confirm to start; the project is not created until then."
+            ),
+        }
+    project = _require_project()
     try:
         session_id, intent = core.classify_message(project, message, state.session_id)
         state.session_id = session_id

@@ -92,7 +92,7 @@ Each structured design run starts a fresh session and sends only the spec and ap
 - **Project parts:** inspect schematic components and supplier candidates. **Use this** stages a candidate in the BOM, **Evaluate this part** requests a read-only review, and **Update schematic** stages a replacement request for the selected references.
 - **Design spec:** KiCad board dimensions, copper layers, and available routing constraints are extracted on project open. Edit the width, height, layer count/names, and other constraints before locking the spec.
 - **Review & apply:** run a read-only plan, apply only after the spec and BOM are approved, run local ERC/DRC, or restore the previous apply snapshot.
-- **New project:** ask Copper to initialize a new/empty folder. This requires a working Copper `project_create` tool and its permission; if unavailable, create the empty KiCad project in KiCad first and open that folder.
+- **New project:** ask in chat to create a new KiCad project, then enter a new/empty destination folder and project name in the panel that opens. Confirm **Create with Copper** to initialize it. This requires a working Copper `project_create` tool and its permission; if unavailable, create the empty KiCad project in KiCad first and open that folder.
 - **AI communication inspector:** a movable, resizable window shows each outgoing YAML task before the AI receives it. Edit and send, or cancel; responses and recent exchanges remain visible in the window for the current app session.
 
 ## 6. Modes

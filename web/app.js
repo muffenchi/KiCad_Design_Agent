@@ -236,7 +236,9 @@ $("#inspector-cancel").addEventListener("click", async () => {
     $("#inspector-response").textContent = "Request cancelled.";
     $("#inspector-send").disabled = true;
     $("#inspector-cancel").disabled = true;
-  } catch (error) { toast(error.message); }
+  } catch (error) {
+    toast(error.message);
+  }
 });
 
 {
@@ -454,13 +456,15 @@ $("#create-project").addEventListener("click", async () => {
     $("#project-path").value = path;
     $("#new-project-panel").classList.add("hidden");
     toast("New KiCad project created. Review and complete its specification.");
-  } catch (error) { toast(error.message); }
+  } catch (error) {
+    toast(`Project creation failed: ${error.message}`);
+    addMessage("assistant", `Project creation failed: ${error.message}`);
+  }
   finally { setBusy(button, false); }
 });
 
 $("#chat-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (!state.project) return toast("Open a KiCad project first.");
   const input = $("#chat-message");
   const message = input.value.trim();
   if (!message) return;
@@ -471,6 +475,10 @@ $("#chat-form").addEventListener("submit", async (event) => {
   try {
     const result = await api("/api/message", { method: "POST", body: JSON.stringify({ message }) });
     const response = addMessage("assistant", result.message || "Review the structured result below.");
+    if (result.action === "create_project") {
+      $("#new-project-panel").classList.remove("hidden");
+      $("#new-project-path").focus();
+    }
     if (result.parts?.length) renderPartCards(response, result.parts);
     if (result.unresolved?.length) {
       const unresolved = result.unresolved.map((part) => `${part.identifier}: no exact LCSC catalog match`).join("\n");
