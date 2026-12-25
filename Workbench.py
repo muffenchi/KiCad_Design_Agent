@@ -16,6 +16,14 @@ Return YAML only with: fit (yes/no/uncertain), recommendation (one concise line)
 risks (short list), checks (short list of datasheet or project facts to verify).
 Use only supplied catalog facts and project facts; mark unknown facts as unknown."""
 
+REPORT_PROMPT = """Review the selected KiCad project for the topic in the task. Inspect it read-only with
+the Copper MCP tools and do not modify files. Return YAML only: summary (one quoted line); findings: list of
+mappings with severity (high, medium or low), refs (list of reference designators), issue, action
+(one short quoted line each); unknowns (list of what could not be checked)."""
+
+class ReportRequest(BaseModel):
+    topic: str = Field(min_length=1, max_length=200)
+
 class PartRequest(BaseModel):
     supplier: str
     mpn: str = ""
@@ -263,5 +271,14 @@ def build_router(require_project):
     @router.post("/api/part/evaluate")
     def evaluate(p: PartRequest):
         return guard(lambda: {"evaluation": evaluate_part(require_project(), p)})
+
+    @router.post("/api/report")
+    def report(request: ReportRequest):
+        def work():
+            project = require_project()
+            _, result = core._read_only(project, lambda: ai.structured(
+                project, {"topic": request.topic}, REPORT_PROMPT, operation=request.topic))
+            return {"report": result}
+        return guard(work)
 
     return router

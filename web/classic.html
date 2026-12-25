@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KiCad Design Agent</title>
+  <link rel="icon" type="image/svg+xml" href="/web/favicon.svg">
+  <link rel="stylesheet" href="/web/style.css">
+<style>.wb-table{width:100%;border-collapse:collapse}.wb-table td,.wb-table th{padding:6px 8px;border-bottom:1px solid #8884;text-align:left;vertical-align:top}.wb-table tr[data-part]{cursor:pointer}</style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <span class="brand-mark">K</span>
+      <span><strong>KiCad Design Agent</strong><small>AI-assisted engineering workspace</small></span>
+    </a>
+    <div class="top-status">
+      <span id="ai-dot" class="status-dot"></span>
+      <span id="ai-status">Connect a project to check OpenCode</span>
+    </div>
+    <button id="open-ai-inspector" class="button button-secondary" type="button">AI communication</button>
+  </header>
+
+  <div class="project-strip">
+    <label class="project-path">
+      <span>PROJECT FOLDER</span>
+      <input id="project-path" type="text" placeholder="C:\Users\you\Documents\KiCad\project\radio\avax">
+    </label>
+    <button id="browse-project" class="button button-secondary">Browse…</button>
+    <label class="password">
+      <span>OPENCODE PASSWORD</span>
+      <input id="password" type="password" autocomplete="current-password" placeholder="Optional if set in environment">
+    </label>
+    <button id="open-project" class="button button-primary">Open project</button>
+    <button id="new-project-toggle" class="button button-secondary">New project</button>
+  </div>
+  <div id="new-project-panel" class="new-project-panel hidden">
+    <label><span>NEW PROJECT FOLDER (must be new or empty)</span><input id="new-project-path" type="text" placeholder="C:\Users\you\Documents\KiCad\project\radio\new-board"></label>
+    <label><span>PROJECT NAME</span><input id="new-project-name" type="text" placeholder="new-board"></label>
+    <button id="create-project" class="button button-primary">Create with Copper</button>
+  </div>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="side-label">WORKSPACE</div>
+      <button class="nav-item active" data-panel="workbench"><span>▦</span> Project parts</button>
+      <button class="nav-item" data-panel="chat"><span>◉</span> Agent chat</button>
+      <button class="nav-item" data-panel="parts"><span>⌕</span> Parts finder</button>
+      <button class="nav-item" data-panel="design"><span>▤</span> Design spec</button>
+      <button class="nav-item" data-panel="execute"><span>▷</span> Review &amp; apply</button>
+      <div class="side-project">
+        <div class="side-label">ACTIVE PROJECT</div>
+        <div id="active-project">No project selected</div>
+      </div>
+      <div class="side-note">AI suggestions are advisory. Verify parts against datasheets before approving or ordering.</div>
+    </aside>
+
+    <main>
+      <section id="panel-workbench" class="panel active">
+        <div class="page-heading"><div><p class="eyebrow">FROM YOUR SCHEMATIC</p><h1>Project parts</h1><p class="muted">Open a project, load its parts, then click one.</p></div><button id="wb-load" class="button button-primary">Load parts</button></div>
+        <div class="card" style="overflow-x:auto"><table id="wb-parts" class="wb-table"></table></div>
+        <div id="wb-detail" class="card hidden" style="overflow-x:auto">
+          <h2 id="wb-title"></h2>
+          <select id="wb-supplier" aria-label="Supplier"></select>
+          <input id="wb-note" aria-label="Constraint" placeholder="Constraint for the AI, e.g. -40 to 85 C">
+          <button id="wb-info" class="button button-secondary">Supplier info</button>
+          <button id="wb-equivalent" class="button button-primary">Find equivalent</button>
+          <p id="wb-message" class="muted"></p>
+          <table id="wb-result" class="wb-table"></table>
+          <pre id="wb-evaluation" class="report-box hidden"></pre>
+        </div>
+      </section>
+      <section id="panel-chat" class="panel">
+        <div class="page-heading">
+          <div><p class="eyebrow">YOUR DESIGN PARTNER</p><h1>What are we working on?</h1>
+            <p class="muted">Ask about your project, request LCSC parts, find alternatives, or describe a new design or upgrade.</p></div>
+          <span id="mode-chip" class="chip">Review mode</span>
+        </div>
+        <div class="chat-layout">
+          <div class="chat-main">
+            <div id="conversation" class="conversation">
+              <div class="welcome-card">
+                <div class="welcome-icon">✳</div>
+                <h2>Design in natural language</h2>
+                <p>Requests are classified into focused workflows. Part data comes from LCSC search; the AI provides concise comparisons in structured YAML.</p>
+                <div class="prompt-examples">
+                  <button class="prompt-example">Find a 3.3V LDO in SOT-23 for 250mA</button>
+                  <button class="prompt-example">Find alternatives to this capacitor: C14663</button>
+                  <button class="prompt-example">I want to add USB-C power input to this board</button>
+                </div>
+              </div>
+            </div>
+            <form id="chat-form" class="composer">
+              <textarea id="chat-message" rows="2" placeholder="Describe what you need..." required></textarea>
+              <div class="composer-footer"><span>Enter to send · Shift+Enter for a new line</span><button class="button button-primary" type="submit">Send message <span>↗</span></button></div>
+            </form>
+          </div>
+          <aside class="workflow-rail">
+            <div class="card">
+              <p class="eyebrow">WORKFLOW</p>
+              <ol class="steps">
+                <li><span>1</span><div><strong>Describe</strong><small>Talk through a part or design request</small></div></li>
+                <li><span>2</span><div><strong>Review</strong><small>Inspect AI rationale and catalog facts</small></div></li>
+                <li><span>3</span><div><strong>Approve</strong><small>Lock spec and selected parts</small></div></li>
+                <li><span>4</span><div><strong>Apply</strong><small>Confirm before editing project files</small></div></li>
+              </ol>
+            </div>
+            <div class="card safety-card"><strong>Project files stay in your control</strong><p>Read-only requests are guarded by snapshots. Design changes require your approval and an explicit Apply confirmation.</p></div>
+          </aside>
+        </div>
+      </section>
+
+      <section id="panel-parts" class="panel">
+        <div class="page-heading"><div><p class="eyebrow">LCSC CATALOG</p><h1>Parts finder</h1><p class="muted">Search current catalog data, compare candidates, and add chosen components to a draft BOM.</p></div></div>
+        <form id="parts-form" class="search-bar">
+          <label><span>PART, MPN OR KEYWORDS</span><input id="parts-query" type="text" placeholder="e.g. 3.3V LDO, USB-C connector" required></label>
+          <label class="package-input"><span>PACKAGE (OPTIONAL)</span><input id="parts-package" type="text" placeholder="SOT-23"></label>
+          <button class="button button-primary" type="submit">Search catalog</button>
+        </form>
+        <div id="parts-message" class="notice hidden"></div>
+        <div class="parts-controls"><span id="parts-count" class="muted">Search results appear here</span>
+          <label class="inline-field"><span>ROLE</span><input id="part-role" type="text" placeholder="e.g. 3V3 regulator"></label>
+          <label class="inline-field"><span>NOTE</span><input id="part-note" type="text" placeholder="Optional requirement"></label>
+          <button id="add-selected-part" class="button button-secondary" disabled>Add selected to BOM</button>
+          <button id="compare-parts" class="button button-secondary" disabled>Compare selected</button></div>
+        <div id="parts-results" class="parts-grid"></div>
+        <div class="card bom-card">
+          <div class="section-title"><div><p class="eyebrow">DRAFT BILL OF MATERIALS</p><h2>Selected for this design</h2></div><button id="approve-bom" class="button button-secondary">Approve BOM</button></div>
+          <div id="bom-list" class="bom-list muted">No parts selected yet.</div>
+        </div>
+      </section>
+
+      <section id="panel-design" class="panel">
+        <div class="page-heading"><div><p class="eyebrow">ENGINEERING INPUT</p><h1>Design specification</h1><p class="muted">Review these inputs. Locking a spec records your approval; changing it later requires re-approval.</p></div></div>
+        <div class="card spec-card">
+          <div class="section-title">
+            <div><p class="eyebrow">PROJECT-DERIVED CONSTRAINTS</p><h2>Board outline &amp; copper stack</h2></div>
+            <button id="refresh-project-spec" class="button button-secondary" type="button">Re-read KiCad</button>
+          </div>
+          <p id="project-facts" class="muted">Open a project to extract its current board facts.</p>
+          <div class="spec-fields">
+            <label><span>BOARD WIDTH · MM</span><input id="spec-width" inputmode="decimal"></label>
+            <label><span>BOARD HEIGHT · MM</span><input id="spec-height" inputmode="decimal"></label>
+            <label><span>COPPER LAYERS</span><input id="spec-layers" inputmode="numeric"></label>
+            <label class="wide"><span>COPPER LAYER NAMES · COMMA-SEPARATED</span><input id="spec-layer-names" placeholder="F.Cu, In1.Cu, In2.Cu, B.Cu"></label>
+            <label><span>BOARD THICKNESS · MM</span><input id="spec-thickness" inputmode="decimal"></label>
+            <label><span>MIN TRACK CLEARANCE · MM</span><input id="spec-clearance" inputmode="decimal"></label>
+            <label><span>MIN TRACK WIDTH · MM</span><input id="spec-track-width" inputmode="decimal"></label>
+            <label><span>MIN DRILL · MM</span><input id="spec-drill" inputmode="decimal"></label>
+          </div>
+          <label class="json-label"><span>FULL SPECIFICATION · JSON</span><textarea id="spec-json" rows="18" spellcheck="false"></textarea></label>
+          <div class="section-footer"><span id="spec-gate" class="gate-label">Spec not locked</span><button id="lock-spec" class="button button-primary">Save &amp; lock spec</button></div>
+        </div>
+      </section>
+
+      <section id="panel-execute" class="panel">
+        <div class="page-heading"><div><p class="eyebrow">CONTROLLED EXECUTION</p><h1>Review &amp; apply</h1><p class="muted">Start with a read-only plan. Apply requires a locked spec, approved BOM, and your confirmation.</p></div></div>
+        <div class="card execute-card">
+          <label><span>WORKFLOW MODE</span><select id="workflow-mode"><option value="review">Review only</option><option value="design">New design</option><option value="upgrade">Upgrade existing board</option></select></label>
+          <div id="gate-list" class="gate-list"></div>
+          <div class="execute-actions"><button id="run-plan" class="button button-secondary">Propose plan</button><button id="run-apply" class="button button-danger" disabled>Apply changes</button><button id="run-verify" class="button button-secondary">Run ERC / DRC</button><button id="run-undo" class="button button-quiet">Undo last apply</button></div>
+          <pre id="report" class="report-box">No workflow report yet.</pre>
+        </div>
+      </section>
+      <div id="toast" class="toast hidden"></div>
+    </main>
+  </div>
+  <aside id="ai-inspector" class="ai-inspector hidden" aria-label="AI communication inspector">
+    <header id="ai-inspector-handle" class="inspector-header">
+      <div><strong>AI communication</strong><small id="inspector-status">No request awaiting review</small></div>
+      <button id="close-ai-inspector" class="inspector-close" type="button" aria-label="Close communication inspector">×</button>
+    </header>
+    <div class="inspector-content">
+      <label><span>OUTGOING TASK · YAML</span><textarea id="inspector-task" rows="14" spellcheck="false"></textarea></label>
+      <div class="inspector-actions">
+        <button id="inspector-send" class="button button-primary" type="button" disabled>Send to AI</button>
+        <button id="inspector-cancel" class="button button-secondary" type="button" disabled>Cancel request</button>
+      </div>
+      <label><span>AI RESPONSE / STATUS</span><pre id="inspector-response" class="report-box">Waiting for an AI request.</pre></label>
+      <details>
+        <summary>Recent communication</summary>
+        <div id="inspector-history" class="inspector-history"></div>
+      </details>
+    </div>
+  </aside>
+  <script src="/web/app.js" defer></script>
+  <script src="/web/Workbench.js" defer></script>
+</body>
+</html>

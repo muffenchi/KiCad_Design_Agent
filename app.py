@@ -126,7 +126,7 @@ class ApiRunLoggingMiddleware:
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
         if (scope.get("type") != "http" or not path.startswith("/api/")
-                or path in {"/api/status", "/api/communication"}
+                or path in {"/api/status", "/api/communication", "/api/activity"}
                 or path.startswith("/api/communication/")):
             await self.application(scope, receive, send)
             return
@@ -220,6 +220,11 @@ def _is_new_project_request(message: str) -> bool:
 
 
 app.include_router(workbench.build_router(_require_project))
+
+
+@app.get("/api/activity")
+def get_activity():
+    return ai.activity()
 
 
 @app.get("/api/communication")

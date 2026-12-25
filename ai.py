@@ -30,6 +30,7 @@ _OPERATOR_REVIEW = contextvars.ContextVar("kicad_design_agent_operator_review", 
 _COMMUNICATION_LOCK = threading.Lock()
 _COMMUNICATION_PENDING = {}
 _COMMUNICATION_HISTORY = deque(maxlen=40)
+ACTIVITY = {"session": None, "stage": "idle", "started": 0, "ended": 0, "error": "", "prompt": ""}
 COMMUNICATION_TIMEOUT_SECONDS = 1800
 LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 LOGGER = logging.getLogger("kicad_design_agent")
@@ -344,6 +345,7 @@ def _run_prompt(project, prompt, agent, session_id=None):
         session_body["model"] = {"providerID": provider, "id": model_id}
     LOGGER.info("OpenCode prompt started: directory=%s agent=%s session=%s",
                 directory, agent, session_id or "<new>")
+    ACTIVITY.update(session=session_id, stage="connecting", started=time.time(), ended=0, error="", prompt=prompt)
     try:
         with client() as c:
             if session_id is None:
@@ -355,9 +357,11 @@ def _run_prompt(project, prompt, agent, session_id=None):
                 LOGGER.info("OpenCode session created: session=%s", session_id)
             else:
                 LOGGER.info("Reusing OpenCode session: session=%s", session_id)
+            ACTIVITY.update(session=session_id, stage="sending")
             LOGGER.info("OpenCode prompt submission started: session=%s", session_id)
             _request_json(c, "POST", f"session/{session_id}/prompt", body={"text": prompt})
             LOGGER.info("OpenCode prompt submitted: session=%s", session_id)
+            ACTIVITY.update(stage="thinking")
             LOGGER.info("Waiting for OpenCode session: session=%s", session_id)
             _request_json(c, "POST", f"experimental/session/{session_id}/wait")
             LOGGER.info("OpenCode session completed: session=%s", session_id)
@@ -370,7 +374,8 @@ def _run_prompt(project, prompt, agent, session_id=None):
             if not message_id:
                 raise RuntimeError("OpenCode completed the session without an assistant message.")
             message = _request_json(c, "GET", f"session/{session_id}/message/{message_id}")
-    except Exception:
+    except Exception as failure:
+        ACTIVITY.update(stage="failed", ended=time.time(), error=str(failure))
         LOGGER.exception("OpenCode prompt failed: directory=%s session=%s", directory, session_id)
         raise
     data = message.get("data", {})
@@ -378,6 +383,7 @@ def _run_prompt(project, prompt, agent, session_id=None):
     if error:
         LOGGER.error("OpenCode returned an assistant error: directory=%s session=%s",
                      directory, session_id)
+        ACTIVITY.update(stage="failed", ended=time.time(), error=str(error))
         raise RuntimeError(str(error))
     answer = "\n".join(part.get("text", "") for part in data.get("content", [])
                        if isinstance(part, dict) and part.get("type") == "text")
@@ -386,6 +392,7 @@ def _run_prompt(project, prompt, agent, session_id=None):
         raise RuntimeError("OpenCode returned no text in its assistant response.")
     LOGGER.info("OpenCode prompt completed: directory=%s session=%s response_chars=%s",
                 directory, session_id, len(answer))
+    ACTIVITY.update(stage="done", ended=time.time())
     return session_id, answer
 
 def chat(project, prompt, session_id=None):
@@ -480,3 +487,26 @@ def ask(project, task, agent):
     reply["session_id"] = session_id
     (folder / "reply.yaml").write_text(yaml.safe_dump(reply, sort_keys=False, allow_unicode=True), "utf-8")
     return reply
+
+def activity():
+    """What the AI is doing now: stage, thinking, tool calls, reply and token count."""
+    now = {**ACTIVITY, "parts": [], "tokens": 0}
+    now["elapsed"] = int((now["ended"] or time.time()) - now["started"]) if now["started"] else 0
+    if not now["session"]:
+        return now
+    try:
+        with client(timeout=5) as c:
+            items = _request_json(c, "GET", f"session/{now['session']}/message",
+                                  params={"type": "assistant", "order": "desc", "limit": "8"}).get("data", [])
+        for message in reversed(items):
+            used = message.get("tokens") or {}
+            now["tokens"] += sum(used.get(key, 0) for key in ("input", "output", "reasoning"))
+            for part in message.get("content") or []:
+                if part.get("type") in ("reasoning", "text"):
+                    now["parts"].append({"type": part["type"], "text": part.get("text", "")})
+                elif part.get("type") == "tool":
+                    now["parts"].append({"type": "tool", "name": part.get("name", ""),
+                                         "status": (part.get("state") or {}).get("status", "")})
+    except Exception as error:
+        now["poll_error"] = f"Could not read AI progress: {type(error).__name__}: {error}"
+    return now
